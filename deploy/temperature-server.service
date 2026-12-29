@@ -1,0 +1,21 @@
+[Unit]
+Description=DS18B20 temperature telemetry TCP receiver
+After=network-online.target mariadb.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=temperature
+Group=temperature
+WorkingDirectory=/opt/temperature-telemetry
+EnvironmentFile=/etc/temperature-telemetry.env
+ExecStart=/usr/bin/python3 /opt/temperature-telemetry/server.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
