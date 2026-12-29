@@ -1,61 +1,60 @@
 #!/usr/bin/env python3
+"""Optional freshness monitor: alert on stale readings, never kill the server.
+
+A missing measurement can mean a sensor, WiFi, Internet, database, or server
+problem. Restarting the listener based solely on missing records is unsafe.
+Use systemd Restart=on-failure to supervise the listener process instead.
+"""
+import logging
+import os
 import time
-import subprocess
-import pymysql
+from datetime import datetime, timezone
 
-# MySQL database connection details
-db_host = "localhost"
-db_user = "sqluser"
-db_pass = "sqlpass"
-db_name = "temp_fl"
-table_name = "temp_fl"
-field_name = "input_time"
+import MySQLdb
 
-# Command to start the server
-start_command = "python3 /usr/sbin/server.py &"
+LOG = logging.getLogger("temperature-watchdog")
+CHECK_SECONDS = int(os.getenv("TEMP_CHECK_SECONDS", "600"))
+STALE_SECONDS = int(os.getenv("TEMP_STALE_SECONDS", "900"))
 
-# Command to kill the server
-kill_command = "pkill -f 'python3 /usr/sbin/server.py'"
 
-# Time to wait before checking again (in seconds)
-check_interval = 600
-
-def check_database():
+def latest_reading_age_seconds():
+    db = MySQLdb.connect(
+        host=os.getenv("TEMP_DB_HOST", "localhost"),
+        user=os.getenv("TEMP_DB_USER", "sqluser"),
+        passwd=os.environ["TEMP_DB_PASSWORD"],
+        db=os.getenv("TEMP_DB_NAME", "temperature"),
+        connect_timeout=5,
+    )
     try:
-        # Connect to the database
-        conn = pymysql.connect(host=db_host, user=db_user, password=db_pass, db=db_name)
-
-        # Create a cursor object
-        cursor = conn.cursor()
-
-        # Query to check the latest entry in the table
-        query = "SELECT %s FROM %s ORDER BY %s DESC LIMIT 2" % (field_name, table_name, field_name)
-
-        # Execute the query
-        cursor.execute(query)
-
-        # Get the latest input time
-        latest_input_time = cursor.fetchone()[0]
-
-        # Calculate the time difference
-        time_difference = time.time() - latest_input_time.timestamp()
-
-        # Check if the time difference is greater than 10 minutes
-        if time_difference > check_interval:
-            # Kill the server process
-            subprocess.run(kill_command, shell=True)
-
-            # Start the server process
-            subprocess.Popen(start_command.split())
-
-    except pymysql.Error as e:
-        print("MySQL Error [%d]: %s" % (e.args[0], e.args[1]))
-
+        # Avoid differing Python/MariaDB local timezone conversions.
+        with db.cursor() as cursor:
+            cursor.execute(
+                "SELECT TIMESTAMPDIFF(SECOND, MAX(input_time), UTC_TIMESTAMP()) "
+                "FROM temp_fl"
+            )
+            (age,) = cursor.fetchone()
+            return age
     finally:
-        # Close the database connection
-        conn.close()
+        db.close()
 
-if __name__ == '__main__':
+
+def main():
+    if CHECK_SECONDS <= 0 or STALE_SECONDS <= 0:
+        raise ValueError("check and stale intervals must be positive")
     while True:
-        check_database()
-        time.sleep(check_interval)
+        try:
+            age = latest_reading_age_seconds()
+            if age is None:
+                LOG.warning("No readings have been stored")
+            elif age > STALE_SECONDS:
+                LOG.warning("Latest reading is %d seconds old", age)
+            else:
+                LOG.info("Latest reading is %d seconds old", age)
+        except (MySQLdb.Error, KeyError):
+            LOG.exception("Unable to inspect latest reading")
+        time.sleep(CHECK_SECONDS)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    main()
